@@ -104,17 +104,63 @@ def test_pair_not_paired_when_open_fails_and_no_token(tmp_path):
 
 
 def test_apply_art_uploads_selects_deletes_old_and_closes(tmp_path):
+    # Listing My Photos fails -> fall back to deleting only the old current image.
     art = MagicMock()
     art.get_current.return_value = {"content_id": "OLD1"}
+    art.available.side_effect = RuntimeError("get_content_list unsupported")
     art.upload.return_value = "NEW1"
     with patch("tvcontrol.connect", return_value=(art, 8002)):
         result = tvcontrol.apply_art("1.2.3.4", b"jpegbytes", token_dir=str(tmp_path))
     art.upload.assert_called_once()
     art.select_image.assert_called_once_with("NEW1")
     art.delete.assert_called_once_with("OLD1")
+    art.delete_list.assert_not_called()
     art.close.assert_called_once()
     assert result["uploaded_id"] == "NEW1"
     assert result["port"] == 8002
+
+
+def test_apply_art_clears_my_photos_before_upload(tmp_path):
+    art = MagicMock()
+    art.get_current.return_value = {"content_id": "MY_F0867"}
+    art.available.return_value = [{"content_id": "MY_F0001"}, {"content_id": "MY_F0867"}]
+    art.upload.return_value = "NEW1"
+    calls = []
+    art.delete_list.side_effect = lambda ids: calls.append(("delete_list", list(ids)))
+    art.upload.side_effect = lambda *a, **k: calls.append(("upload",)) or "NEW1"
+    with patch("tvcontrol.connect", return_value=(art, 8002)):
+        result = tvcontrol.apply_art("1.2.3.4", b"jpegbytes", token_dir=str(tmp_path))
+    art.available.assert_called_once_with(tvcontrol.MY_PHOTOS_CATEGORY)
+    assert calls[0] == ("delete_list", ["MY_F0001", "MY_F0867"])
+    assert calls[1] == ("upload",)
+    art.select_image.assert_called_once_with("NEW1")
+    art.delete.assert_not_called()  # old current already cleared
+    assert result["uploaded_id"] == "NEW1"
+
+
+def test_clear_my_photos_deletes_in_batches_and_survives_a_failed_batch(tmp_path, monkeypatch):
+    monkeypatch.setattr(tvcontrol, "DELETE_BATCH", 2)
+    art = MagicMock()
+    art.get_current.return_value = None
+    art.available.return_value = [{"content_id": f"MY_F{i:04d}"} for i in range(5)]
+    art.delete_list.side_effect = [True, RuntimeError("busy"), True]
+    art.upload.return_value = "NEW1"
+    with patch("tvcontrol.connect", return_value=(art, 8002)):
+        result = tvcontrol.apply_art("1.2.3.4", b"jpegbytes", token_dir=str(tmp_path))
+    assert [c.args[0] for c in art.delete_list.call_args_list] == [
+        ["MY_F0000", "MY_F0001"], ["MY_F0002", "MY_F0003"], ["MY_F0004"]]
+    assert result["uploaded_id"] == "NEW1"
+
+
+def test_apply_art_with_empty_my_photos_skips_delete(tmp_path):
+    art = MagicMock()
+    art.get_current.return_value = {"content_id": "SAM-S0700"}  # Art Store piece
+    art.available.return_value = []
+    art.upload.return_value = "NEW1"
+    with patch("tvcontrol.connect", return_value=(art, 8002)):
+        tvcontrol.apply_art("1.2.3.4", b"jpegbytes", token_dir=str(tmp_path))
+    art.delete_list.assert_not_called()
+    art.delete.assert_not_called()  # never delete non-My-Photos art
 
 
 def test_apply_art_tolerates_get_current_failure_and_still_closes(tmp_path):

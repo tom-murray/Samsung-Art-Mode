@@ -24,6 +24,11 @@ ART_CALL_TIMEOUT = 12.0
 # the TV stalls, so give the REST lookups their own bound too.
 REST_TIMEOUT = 8.0
 _TIMEOUT_MARKER = "timed out after"
+# "My Photos" on the Frame. Everything we upload lands here, as do photos added
+# from the SmartThings app; both are cleared before each upload.
+MY_PHOTOS_CATEGORY = "MY-C0002"
+# Delete in batches so one huge request can't blow the per-call timeout.
+DELETE_BATCH = 50
 
 
 def _call_bounded(fn, timeout: float = ART_CALL_TIMEOUT):
@@ -231,12 +236,40 @@ class _ArtSession:
         _safe_close(self.art)
 
 
+def _clear_my_photos(session: "_ArtSession", ip: str) -> bool:
+    """Delete every photo in My Photos before uploading a new one.
+
+    Frames have limited art storage; once it fills, uploads fail with error -11.
+    Deleting only the previously shown image let leftovers pile up whenever that
+    step was skipped, so clear the whole category instead. Returns True if the
+    list could be read (so the caller knows the old image is already gone).
+    """
+    items, list_err = session.run(lambda a: a.available(MY_PHOTOS_CATEGORY), timeout=30)
+    if list_err or items is None:
+        log.warning("listing My Photos failed on %s (%s); skipping clear", ip, list_err)
+        return False
+    ids = [i["content_id"] for i in items if i.get("content_id")]
+    deleted = 0
+    for start in range(0, len(ids), DELETE_BATCH):
+        batch = ids[start:start + DELETE_BATCH]
+        _, del_err = session.run(lambda a, b=batch: a.delete_list(b), timeout=30)
+        if del_err:
+            log.warning("deleting %d photos on %s failed (%s)", len(batch), ip, del_err)
+        else:
+            deleted += len(batch)
+    log.info("cleared My Photos on %s: %d/%d deleted", ip, deleted, len(ids))
+    return True
+
+
 def apply_art(ip: str, image_bytes: bytes, token_dir: str = None, mac: str = None):
     session = _ArtSession(ip, token_dir, mac)
     try:
         current, cur_err = session.run(lambda a: a.get_current())
         if cur_err:
             log.warning("get_current failed on %s (%s); skipping delete-old", ip, cur_err)
+
+        if _clear_my_photos(session, ip):
+            current = None  # already deleted with the rest
 
         uploaded_id, up_err = session.run(lambda a: _upload(a, image_bytes), timeout=120)
         if up_err or not uploaded_id:
